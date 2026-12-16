@@ -53,7 +53,13 @@
 #if defined(XP_WIN) || defined(MOZ_WIDGET_GTK)
 @RESPATH@/fonts/*
 #endif
+#ifdef GECKO_W10M
+; English only: the phone ships en-US, and other English locales fall back to
+; it (intl.hyphenation-alias.en-*). 2.7 MB of the package was the other 45.
+@RESPATH@/hyphenation/hyph_en_US.hyf
+#else
 @RESPATH@/hyphenation/*
+#endif
 #ifdef HAVE_MAKENSISU
 @BINPATH@/uninstall/helper.exe
 #endif
