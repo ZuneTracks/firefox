@@ -1047,6 +1047,23 @@ class ModalPrompter {
 
   async openPrompt(args) {
     if (!this.browsingContext) {
+      // Windows 10 Mobile: a window of its own is a headless dialog drawn
+      // over the page, sized to one long line of text and cut to the
+      // screen's width -- the "launch this executable?" question came up as
+      // bare text with its buttons off the screen. The browser window's
+      // dialog box is laid out for the phone.
+      if (
+        Services.prefs.getBoolPref(
+          "prompts.windowPromptSubDialog.parentless",
+          false
+        )
+      ) {
+        let win = Services.wm.getMostRecentWindow("navigator:browser");
+        if (win?.gDialogBox) {
+          await this.openInternalWindowPrompt(win, args);
+          return args;
+        }
+      }
       // We don't have a browsing context, fallback to a window prompt.
       args.modalType = MODAL_TYPE_WINDOW;
       this.openWindowPrompt(null, args);

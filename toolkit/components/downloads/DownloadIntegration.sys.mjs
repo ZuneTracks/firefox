@@ -822,7 +822,7 @@ export var DownloadIntegration = {
       Services.policies.isExemptExecutableExtension(
         aDownload.source.url,
         fileExtension
-      );
+      ) || this._isLaunchWithoutPromptExtension(fileExtension);
 
     // Ask for confirmation if the file is executable, except for .exe on
     // Windows where the operating system will show the prompt based on the
@@ -961,6 +961,28 @@ export var DownloadIntegration = {
       lazy.NetUtil.newURI(file),
       Services.scriptSecurityManager.getSystemPrincipal()
     );
+  },
+
+  /**
+   * Whether files with this extension are handed to the system without the
+   * executable warning: browser.download.launchWithoutPrompt.extensions, a
+   * comma-separated list. Windows 10 Mobile lists its app packages there: the
+   * system's own installer asks before anything is installed, and its
+   * launcher refuses the file types that run code directly.
+   */
+  _isLaunchWithoutPromptExtension(fileExtension) {
+    if (!fileExtension) {
+      return false;
+    }
+    let list = Services.prefs.getStringPref(
+      "browser.download.launchWithoutPrompt.extensions",
+      ""
+    );
+    return list
+      .toLowerCase()
+      .split(",")
+      .map(e => e.trim())
+      .includes(fileExtension.toLowerCase());
   },
 
   /**
