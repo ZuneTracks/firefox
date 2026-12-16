@@ -78,11 +78,13 @@ elif CONFIG["OS_TARGET"] == "SunOS":
 elif CONFIG["OS_TARGET"] == "WINNT":
     OS_LIBS += [
         "advapi32",
-        "wsock32",
         "ws2_32",
         "mswsock",
         "winmm",
     ]
+    # Not wsock32, the Winsock 1 forwarder, which is a desktop-only API to a
+    # Store app; see _PR_LINK_WS2_32 in prmapopt.c.
+    DEFINES["_PR_LINK_WS2_32"] = True
     DEFINES["XP_PC"] = True
     DEFINES["WIN32"] = True
     # For historical reasons we use the WIN95 NSPR target instead of

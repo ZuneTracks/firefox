@@ -11,6 +11,25 @@
 #include <winsock.h>
 #include <errno.h>
 
+#ifdef _PR_LINK_WS2_32
+/*
+ * winsock's FD_ISSET calls __WSAFDIsSet, which ws2_32.lib imports by
+ * ordinal -- not an API a Store app may use that way. It is only a search
+ * of the set's array.
+ */
+static __inline int _pr_fd_isset(SOCKET fd, const fd_set* set) {
+  u_int i;
+  for (i = 0; i < set->fd_count; i++) {
+    if (set->fd_array[i] == fd) {
+      return 1;
+    }
+  }
+  return 0;
+}
+#undef FD_ISSET
+#define FD_ISSET(fd, set) _pr_fd_isset((SOCKET)(fd), (set))
+#endif
+
 /*
  * Internal configuration macros
  */

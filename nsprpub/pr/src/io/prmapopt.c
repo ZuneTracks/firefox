@@ -32,6 +32,30 @@
 
 #include "primpl.h"
 
+/*
+ * Linked against ws2_32 rather than wsock32 (see config/external/nspr/pr/
+ * moz.build): ws2_32's setsockopt() takes the Winsock 2 numbers for the IP
+ * options, which are not the ones winsock.h gives. wsock32 translated them.
+ */
+#if defined(WIN32) && defined(_PR_LINK_WS2_32)
+#undef IP_TOS
+#define IP_TOS 3
+#undef IP_TTL
+#define IP_TTL 4
+#undef IP_MULTICAST_IF
+#define IP_MULTICAST_IF 9
+#undef IP_MULTICAST_TTL
+#define IP_MULTICAST_TTL 10
+#undef IP_MULTICAST_LOOP
+#define IP_MULTICAST_LOOP 11
+#undef IP_ADD_MEMBERSHIP
+#define IP_ADD_MEMBERSHIP 12
+#undef IP_DROP_MEMBERSHIP
+#define IP_DROP_MEMBERSHIP 13
+#undef IP_DONTFRAGMENT
+#define IP_DONTFRAGMENT 14
+#endif
+
 #if defined(LINUX) || defined(ANDROID)
 #include <netinet/in.h>
 #endif

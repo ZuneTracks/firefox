@@ -165,8 +165,21 @@ _PR_MD_OPEN_SEMAPHORE(const char* osname, PRIntn flags, PRIntn mode,
             return NULL;
         }
     } else {
+#ifdef WINCE
         sem->sem =
             OpenSemaphore(SEMAPHORE_MODIFY_STATE | SYNCHRONIZE, FALSE, osname);
+#else
+        /* The W form: OpenSemaphoreA is a desktop-only API to a Store app. */
+        {
+            WCHAR wosname[MAX_PATH];
+            if (MultiByteToWideChar(CP_ACP, 0, osname, -1, wosname, MAX_PATH)) {
+                sem->sem = OpenSemaphoreW(SEMAPHORE_MODIFY_STATE | SYNCHRONIZE,
+                                          FALSE, wosname);
+            } else {
+                sem->sem = NULL;
+            }
+        }
+#endif
         if (sem->sem == NULL) {
             DWORD err = GetLastError();
 
