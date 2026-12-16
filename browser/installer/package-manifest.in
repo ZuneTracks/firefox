@@ -256,7 +256,10 @@
 ; DevTools
 @RESPATH@/browser/chrome/devtools@JAREXT@
 @RESPATH@/browser/chrome/devtools.manifest
+#ifndef GECKO_W10M
+; DevTools server only (browser/moz.configure): no client, no debugger prefs.
 @RESPATH@/browser/@PREF_DIR@/debugger.js
+#endif
 
 ; PdfJs
 @RESPATH@/chrome/pdfjs.manifest
@@ -275,7 +278,9 @@
 
 ; shell assets
 #ifdef XP_WIN
+#ifndef GECKO_W10M
 @RESPATH@/browser/components/shell/assets/kit.gif
+#endif
 #endif
 
 ; [Default Preferences]

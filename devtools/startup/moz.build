@@ -15,6 +15,10 @@ if CONFIG["MOZ_DEVTOOLS"] == "all":
     DIRS += [
         "locales",
     ]
+else:
+    DIRS += [
+        "borrowed",
+    ]
 
 XPCOM_MANIFESTS += [
     "components.conf",

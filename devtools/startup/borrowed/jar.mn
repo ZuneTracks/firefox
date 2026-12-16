@@ -1,0 +1,15 @@
+#filter substitution
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at http://mozilla.org/MPL/2.0/.
+
+# Files the rest of the browser borrows from the DevTools client, packaged on
+# their own when only the server is built (MOZ_DEVTOOLS=server): the toolkit
+# colour picker's strings and the globe icon of Settings' proxy group.
+
+[localization] @AB_CD@.jar:
+    devtools/client/inspector.ftl  (../../client/locales/en-US/inspector.ftl)
+
+devtools.jar:
+%   skin devtools classic/1.0 %skin/
+    skin/images/globe.svg  (../../client/themes/images/globe.svg)

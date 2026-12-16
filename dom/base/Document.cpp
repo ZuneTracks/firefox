@@ -11483,6 +11483,25 @@ nsViewportInfo Document::GetViewportInfo(const ScreenIntSize& aDisplaySize) {
                                 nsViewportInfo::ZoomFlag::AllowZoom,
                                 nsViewportInfo::ZoomBehaviour::Mobile);
         }
+
+#ifdef GECKO_W10M
+        // The browser's own pages (about:preferences, about:addons, error
+        // pages and the rest) carry no viewport tag: on the desktop they
+        // never needed one. Without one a phone lays them out 980 CSS pixels
+        // wide and shrinks them to fit, every control at half the size of
+        // the browser's own. They get the display's width at the widget's
+        // own scale, as the chrome has. A page that sets a tag keeps it;
+        // gecko.about.deviceWidth=false brings the desktop width back.
+        if (nsIURI* uri = GetDocumentURI();
+            uri && uri->SchemeIs("about") && !NS_IsAboutBlank(uri) &&
+            !NS_IsAboutSrcdoc(uri) &&
+            Preferences::GetBool("gecko.about.deviceWidth", true)) {
+          mViewportType = DisplayWidthHeight;
+          return nsViewportInfo(aDisplaySize, defaultScale,
+                                nsViewportInfo::ZoomFlag::AllowZoom,
+                                nsViewportInfo::ZoomBehaviour::Mobile);
+        }
+#endif
       }
 
       ViewportMetaData metaData = GetViewportMetaData();

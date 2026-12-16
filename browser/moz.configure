@@ -14,7 +14,10 @@ imply_option("MOZ_PROFILE_MIGRATOR", True)
 imply_option("MOZ_APP_VENDOR", "Mozilla")
 imply_option("MOZ_APP_ID", "{ec8030f7-c20a-464f-9b0e-13a3a9e97384}")
 # Include the DevTools client, not just the server (which is the default)
-imply_option("MOZ_DEVTOOLS", "all")
+imply_option("MOZ_DEVTOOLS", "all", when=depends(uwp)(lambda u: not u))
+# Windows 10 Mobile: the toolbox can't be used on the phone, so ship only the
+# server (saves about 3.4 MB of omni.ja).
+imply_option("MOZ_DEVTOOLS", "server", when=uwp)
 imply_option("BROWSER_CHROME_URL", "chrome://browser/content/browser.xhtml")
 
 

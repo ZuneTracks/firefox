@@ -77,9 +77,19 @@ var gSearchResultsPane = {
         .getElementById("search-results-back-button")
         .addEventListener("click", () => this.handleSearchResultsBack());
       window.addEventListener("DOMContentLoaded", () => {
-        this.searchInput.updateComplete.then(() => {
-          this.searchInput.focus();
-        });
+        // GECKO_W10M: on a phone, focusing the search box raises the
+        // on-screen keyboard over the category list every time Settings
+        // opens.
+        if (
+          Services.prefs.getBoolPref(
+            "browser.preferences.search.focusOnLoad",
+            true
+          )
+        ) {
+          this.searchInput.updateComplete.then(() => {
+            this.searchInput.focus();
+          });
+        }
         // Initialize other panes in an idle callback.
         window.requestIdleCallback(() => this.initializeCategories());
       });
