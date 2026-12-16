@@ -31,20 +31,78 @@ using namespace mozilla::gfx;
 #  define FE_FONTSMOOTHINGCLEARTYPE 2
 #endif
 
+#if defined(GECKO_W10M)
+#  include "mozilla/Sprintf.h"
+extern "C" void GeckoW10mNote(const char* text);
+#endif
+
 // Cleartype can be dynamically enabled/disabled, so we have to allow for
 // dynamically updating it.
 static BYTE GetSystemTextQuality() {
   BOOL font_smoothing;
   UINT smoothing_type;
 
+#if defined(GECKO_W10M)
+  // SystemParametersInfo fails in the app container on Windows 10 Mobile (as
+  // SPI_GETNONCLIENTMETRICS does, see ui.font.* in build-appx.sh), and the
+  // upstream answer to a failure is DEFAULT_QUALITY: no antialiasing at all.
+  // Every glyph in the chrome and in pages was then drawn aliased
+  // (FontRenderMode::Mono, GDI-classic metrics, no subpixel positioning) --
+  // the rough, low-resolution text. The phone's own text is greyscale, so
+  // that is what a failure means here.
+  //   -1  ask the system; greyscale if it will not say (shipped)
+  //    0  no antialiasing (what upstream does on a failure)
+  //    1  greyscale     2  ClearType
+  const int32_t forced =
+      Preferences::GetInt("gfx.font_rendering.gecko-w10m.text-quality", -1);
+  static bool noted = false;
+  if (forced >= 0 && forced <= 2) {
+    const BYTE quality = forced == 0   ? DEFAULT_QUALITY
+                         : forced == 1 ? ANTIALIASED_QUALITY
+                                       : CLEARTYPE_QUALITY;
+    if (!noted) {
+      noted = true;
+      char note[128];
+      SprintfLiteral(note, "text: quality %d from the pref", int(forced));
+      GeckoW10mNote(note);
+    }
+    return quality;
+  }
+  if (!SystemParametersInfo(SPI_GETFONTSMOOTHING, 0, &font_smoothing, 0)) {
+    if (!noted) {
+      noted = true;
+      char note[128];
+      SprintfLiteral(note,
+                     "text: the system will not say how to smooth fonts "
+                     "(error %lu), greyscale",
+                     static_cast<unsigned long>(GetLastError()));
+      GeckoW10mNote(note);
+    }
+    return ANTIALIASED_QUALITY;
+  }
+  if (!noted) {
+    noted = true;
+    char note[128];
+    UINT type = 0;
+    SystemParametersInfo(SPI_GETFONTSMOOTHINGTYPE, 0, &type, 0);
+    SprintfLiteral(note, "text: the system smooths fonts %d, type %u",
+                   int(font_smoothing), type);
+    GeckoW10mNote(note);
+  }
+#else
   if (!SystemParametersInfo(SPI_GETFONTSMOOTHING, 0, &font_smoothing, 0)) {
     return DEFAULT_QUALITY;
   }
+#endif
 
   if (font_smoothing) {
     if (!SystemParametersInfo(SPI_GETFONTSMOOTHINGTYPE, 0, &smoothing_type,
                               0)) {
+#if defined(GECKO_W10M)
+      return ANTIALIASED_QUALITY;
+#else
       return DEFAULT_QUALITY;
+#endif
     }
 
     if (smoothing_type == FE_FONTSMOOTHINGCLEARTYPE) {
@@ -54,7 +112,12 @@ static BYTE GetSystemTextQuality() {
     return ANTIALIASED_QUALITY;
   }
 
+#if defined(GECKO_W10M)
+  // Not aliased on a phone either when the system says smoothing is off.
+  return ANTIALIASED_QUALITY;
+#else
   return DEFAULT_QUALITY;
+#endif
 }
 
 #ifndef SPI_GETFONTSMOOTHINGCONTRAST
