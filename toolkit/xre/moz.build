@@ -68,6 +68,11 @@ if CONFIG["MOZ_WIDGET_TOOLKIT"] == "windows":
     DIRS += [
         "dllservices",
     ]
+    if CONFIG["MOZ_UWP"]:
+        # Not unified: it defines Windows API names under their own names.
+        SOURCES += [
+            "W10mStoreImports.cpp",
+        ]
 elif CONFIG["MOZ_WIDGET_TOOLKIT"] == "cocoa":
     EXPORTS.mozilla += [
         "MacAutoreleasePool.h",

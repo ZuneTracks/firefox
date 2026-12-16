@@ -322,6 +322,27 @@ FARPROC WINAPI GeckoW10mDelayLoadFailure(unsigned notification,
 
 }  // namespace
 
+// For W10mStoreImports.cpp, which answers at link time for the functions the
+// Store does not allow, with these same substitutes and the same log.
+extern "C" void GeckoW10mRecordStub(const char* aDll, const char* aProc) {
+  RecordSubstitution(aDll, aProc);
+}
+
+extern "C" DWORD WINAPI GeckoW10mStoreMsgWaitForMultipleObjectsEx(
+    DWORD aCount, const HANDLE* aHandles, DWORD aMilliseconds, DWORD aWakeMask,
+    DWORD aFlags) {
+  return GeckoW10mMsgWaitForMultipleObjectsEx(aCount, aHandles, aMilliseconds,
+                                              aWakeMask, aFlags);
+}
+
+extern "C" DWORD WINAPI GeckoW10mStoreGetSysColor(int aIndex) {
+  return GeckoW10mGetSysColor(aIndex);
+}
+
+extern "C" UINT WINAPI GeckoW10mStoreGetCaretBlinkTime() {
+  return GeckoW10mGetCaretBlinkTime();
+}
+
 // Bringing an engine up on a device with no debugger means the engine has to
 // be able to say things. printf_stderr goes nowhere in a packaged app -- the
 // process has no console, and ucrtbase captured the standard handles long

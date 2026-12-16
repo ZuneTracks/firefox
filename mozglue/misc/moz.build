@@ -106,6 +106,12 @@ if CONFIG["OS_ARCH"] == "WINNT":
             "PreXULSkeletonUI.cpp",
         ]
 
+    # GeckoW10m: keep mozglue's imports on the Store's supported-API list.
+    if CONFIG["MOZ_UWP"]:
+        SOURCES += [
+            "W10mStoreImports.cpp",
+        ]
+
 if CONFIG["OS_ARCH"] == "WINNT":
     SOURCES += [
         "ConditionVariable_futex.cpp",
