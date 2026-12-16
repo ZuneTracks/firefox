@@ -15,7 +15,11 @@
 //    time with the very same stub, and the same line in the substitution log,
 //    so nothing about them changes but the import table;
 //  - on the device, and reachable, with an allowed function that does the
-//    same work: reimplemented here on the allowed one;
+//    same work: reimplemented here on the allowed one. Some of those are
+//    Win32 calls answered over WinRT -- interface change notification over
+//    NetworkInformation, the display power request over DisplayRequest --
+//    and some are the NT file calls Rust's std makes, answered over
+//    CreateFile2, ReadFile and WriteFile;
 //  - on the device, and desktop-only work this port never does -- MSI,
 //    services, the shell's file dialogs and tray, HID, job objects: failed up
 //    front, the way they would on a device without the library, and logged
@@ -29,11 +33,22 @@
 // bind here and the import never reaches the table. Answering every signature
 // with a nullary stub relies on the caller removing its own arguments, which
 // is true of 32-bit ARM, x64 and ARM64, and not of x86.
+//
+// Six of user32's display functions -- GetSystemMetrics and its kin -- are
+// allowed from the api-ms-win-ntuser-sysparams API set, not from user32;
+// toolkit/library/build links xul against a generated import library for
+// that set so they are imported from there instead.
 
 #include <windows.h>
 #include <bcrypt.h>
 #include <pathcch.h>
+#include <roapi.h>
+#include <winstring.h>
+#include <windows.networking.connectivity.h>
+#include <windows.system.display.h>
 
+#include <new>
+#include <string.h>
 #include <wchar.h>
 
 #if !defined(_M_ARM) && !defined(_M_X64) && !defined(_M_ARM64)
@@ -415,6 +430,517 @@ LPWSTR WINAPI w10m_StrStrIW(LPCWSTR aHaystack, LPCWSTR aNeedle) {
 
 }  // extern "C"
 
+// ---- WinRT in place of the desktop's notifications and power requests ----
+//
+// The threads that ask for these are Gecko's own, with no apartment of their
+// own; the process's implicit multithreaded apartment is enough for the
+// activation factories, and is entered once and never left.
+
+namespace {
+
+bool EnsureWinRT() {
+  static const bool sReady = [] {
+    CO_MTA_USAGE_COOKIE cookie;
+    return SUCCEEDED(::CoIncrementMTAUsage(&cookie));
+  }();
+  return sReady;
+}
+
+template <size_t N>
+HRESULT GetStatics(const wchar_t (&aClass)[N], REFIID aIid, void** aOut) {
+  HSTRING_HEADER header;
+  HSTRING name;
+  HRESULT hr = ::WindowsCreateStringReference(
+      aClass, static_cast<UINT32>(N - 1), &header, &name);
+  if (SUCCEEDED(hr)) {
+    hr = ::RoGetActivationFactory(name, aIid, aOut);
+  }
+  return hr;
+}
+
+using ABI::Windows::Networking::Connectivity::INetworkInformationStatics;
+using ABI::Windows::Networking::Connectivity::INetworkStatusChangedEventHandler;
+
+// netioapi.h's PIPINTERFACE_CHANGE_CALLBACK and MIB_NOTIFICATION_TYPE.
+typedef VOID(NTAPI* InterfaceChangeCallback)(PVOID aContext, PVOID aRow,
+                                              int aType);
+constexpr int kMibParameterNotification = 0;
+constexpr int kMibInitialNotification = 3;
+
+// NetworkStatusChanged fires for what NotifyIpInterfaceChange reports -- an
+// interface coming, going or changing its addresses -- though without saying
+// which interface; the row is left null, which the callers here never read.
+// Cancelling waits for a callback in flight, as CancelMibChangeNotify2 does.
+class InterfaceChangeSubscription final
+    : public INetworkStatusChangedEventHandler,
+      public IAgileObject {
+ public:
+  InterfaceChangeSubscription(InterfaceChangeCallback aCallback,
+                              PVOID aContext)
+      : mCallback(aCallback), mContext(aContext) {}
+
+  IFACEMETHODIMP QueryInterface(REFIID aIid, void** aOut) override {
+    if (!aOut) {
+      return E_POINTER;
+    }
+    if (aIid == __uuidof(IUnknown) ||
+        aIid == __uuidof(INetworkStatusChangedEventHandler)) {
+      *aOut = static_cast<INetworkStatusChangedEventHandler*>(this);
+    } else if (aIid == __uuidof(IAgileObject)) {
+      *aOut = static_cast<IAgileObject*>(this);
+    } else {
+      *aOut = nullptr;
+      return E_NOINTERFACE;
+    }
+    AddRef();
+    return S_OK;
+  }
+  IFACEMETHODIMP_(ULONG) AddRef() override {
+    return static_cast<ULONG>(::InterlockedIncrement(&mRefCount));
+  }
+  IFACEMETHODIMP_(ULONG) Release() override {
+    const LONG count = ::InterlockedDecrement(&mRefCount);
+    if (!count) {
+      if (mStatics) {
+        mStatics->Release();
+      }
+      delete this;
+    }
+    return static_cast<ULONG>(count);
+  }
+  IFACEMETHODIMP Invoke(IInspectable*) override {
+    Notify(kMibParameterNotification);
+    return S_OK;
+  }
+
+  void Notify(int aType) {
+    ::AcquireSRWLockShared(&mLock);
+    if (mCallback) {
+      mCallback(mContext, nullptr, aType);
+    }
+    ::ReleaseSRWLockShared(&mLock);
+  }
+
+  bool Subscribe() {
+    if (FAILED(GetStatics(
+            RuntimeClass_Windows_Networking_Connectivity_NetworkInformation,
+            __uuidof(INetworkInformationStatics),
+            reinterpret_cast<void**>(&mStatics)))) {
+      mStatics = nullptr;
+      return false;
+    }
+    return SUCCEEDED(mStatics->add_NetworkStatusChanged(this, &mToken));
+  }
+
+  void Revoke() {
+    mStatics->remove_NetworkStatusChanged(mToken);
+    ::AcquireSRWLockExclusive(&mLock);
+    mCallback = nullptr;
+    ::ReleaseSRWLockExclusive(&mLock);
+  }
+
+ private:
+  ~InterfaceChangeSubscription() = default;
+
+  volatile LONG mRefCount = 1;
+  SRWLOCK mLock = SRWLOCK_INIT;
+  InterfaceChangeCallback mCallback;
+  PVOID mContext;
+  INetworkInformationStatics* mStatics = nullptr;
+  EventRegistrationToken mToken = {};
+};
+
+VOID CALLBACK DeliverInitialNotification(PTP_CALLBACK_INSTANCE,
+                                         PVOID aSubscription) {
+  auto* subscription = static_cast<InterfaceChangeSubscription*>(aSubscription);
+  subscription->Notify(kMibInitialNotification);
+  subscription->Release();
+}
+
+// A power request is a DisplayRequest. Keeping the screen on is the one kind
+// an app can ask for; the system and execution kinds ask that the machine not
+// sleep under a running process, and a foreground app on the phone is not
+// suspended, so those succeed with nothing to do.
+struct PowerRequest {
+  ABI::Windows::System::Display::IDisplayRequest* mDisplay;
+  LONG mDisplayActive;
+};
+
+constexpr int kPowerRequestDisplayRequired = 0;
+
+PowerRequest* AsPowerRequest(HANDLE aHandle) {
+  if (!aHandle || aHandle == INVALID_HANDLE_VALUE) {
+    ::SetLastError(ERROR_INVALID_HANDLE);
+    return nullptr;
+  }
+  return static_cast<PowerRequest*>(aHandle);
+}
+
+// winternl.h's IO_STATUS_BLOCK and OBJECT_ATTRIBUTES, which this file cannot
+// include beside windows.h.
+struct IoStatusBlock {
+  union {
+    LONG Status;
+    PVOID Pointer;
+  };
+  ULONG_PTR Information;
+};
+
+struct ObjectAttributes {
+  ULONG Length;
+  HANDLE RootDirectory;
+  CountedString* ObjectName;
+  ULONG Attributes;
+  PVOID SecurityDescriptor;
+  PVOID SecurityQualityOfService;
+};
+
+constexpr LONG kStatusSuccess = 0;
+constexpr LONG kStatusInvalidParameter = static_cast<LONG>(0xC000000DL);
+constexpr LONG kStatusEndOfFile = static_cast<LONG>(0xC0000011L);
+constexpr LONG kStatusNoMemory = static_cast<LONG>(0xC0000017L);
+constexpr LONG kStatusObjectNameNotFound = static_cast<LONG>(0xC0000034L);
+constexpr LONG kStatusObjectPathNotFound = static_cast<LONG>(0xC000003AL);
+constexpr LONG kStatusObjectPathSyntaxBad = static_cast<LONG>(0xC000003BL);
+constexpr LONG kStatusFileIsADirectory = static_cast<LONG>(0xC00000BAL);
+constexpr LONG kStatusNotADirectory = static_cast<LONG>(0xC0000103L);
+
+constexpr ULONG kObjDontReparse = 0x00001000;
+constexpr ULONG kFileDirectoryFile = 0x00000001;
+constexpr ULONG kFileSynchronousIoAlert = 0x00000010;
+constexpr ULONG kFileSynchronousIoNonalert = 0x00000020;
+constexpr ULONG kFileNonDirectoryFile = 0x00000040;
+constexpr ULONG kFileDeleteOnClose = 0x00001000;
+constexpr ULONG kFileOpenReparsePoint = 0x00200000;
+constexpr ULONG_PTR kFileOpened = 1;
+
+// A Win32 error in NTSTATUS form, which RtlNtStatusToDosError above gives
+// back unchanged; the few statuses callers test for by value are named.
+LONG StatusFromError(DWORD aError) {
+  switch (aError) {
+    case ERROR_FILE_NOT_FOUND: return kStatusObjectNameNotFound;
+    case ERROR_PATH_NOT_FOUND: return kStatusObjectPathNotFound;
+    case ERROR_HANDLE_EOF: return kStatusEndOfFile;
+  }
+  return static_cast<LONG>(0xC0070000UL | (aError & 0xFFFF));
+}
+
+LONG Complete(IoStatusBlock* aIo, HANDLE aEvent, LONG aStatus,
+              ULONG_PTR aInformation) {
+  if (aIo) {
+    aIo->Status = aStatus;
+    aIo->Information = aInformation;
+  }
+  if (aEvent) {
+    ::SetEvent(aEvent);
+  }
+  return aStatus;
+}
+
+// NtReadFile and NtWriteFile, as Rust's standard library calls them: on a
+// synchronous handle, at the current position or at an offset, with no APC.
+// The Win32 calls take the same handle; an offset goes in an OVERLAPPED,
+// which on an asynchronous handle is then waited for, as the NT caller would.
+template <typename Transfer>
+LONG TransferAt(HANDLE aFile, HANDLE aEvent, IoStatusBlock* aIo,
+                const LARGE_INTEGER* aOffset, bool aAllowAppend,
+                Transfer aTransfer) {
+  if (aEvent) {
+    ::ResetEvent(aEvent);
+  }
+  DWORD done = 0;
+  BOOL ok;
+  // -2 is FILE_USE_FILE_POINTER_POSITION; -1, on a write, the end of file,
+  // which WriteFile spells the same way.
+  if (aOffset && (aOffset->QuadPart >= 0 ||
+                  (aAllowAppend && aOffset->QuadPart == -1))) {
+    OVERLAPPED overlapped = {};
+    overlapped.Offset = aOffset->LowPart;
+    overlapped.OffsetHigh = static_cast<DWORD>(aOffset->HighPart);
+    ok = aTransfer(&done, &overlapped);
+    if (!ok && ::GetLastError() == ERROR_IO_PENDING) {
+      ok = ::GetOverlappedResult(aFile, &overlapped, &done, TRUE);
+    }
+  } else {
+    ok = aTransfer(&done, nullptr);
+  }
+  if (!ok) {
+    return Complete(aIo, aEvent, StatusFromError(::GetLastError()), 0);
+  }
+  return Complete(aIo, aEvent, kStatusSuccess, done);
+}
+
+}  // namespace
+
+extern "C" {
+
+// ---- COM ----
+
+HRESULT WINAPI w10m_CoInitialize(LPVOID aReserved) {
+  return ::CoInitializeEx(aReserved, COINIT_APARTMENTTHREADED);
+}
+
+// ---- Network change notification ----
+
+DWORD WINAPI w10m_NotifyIpInterfaceChange(ULONG aFamily,
+                                          InterfaceChangeCallback aCallback,
+                                          PVOID aContext,
+                                          BOOLEAN aInitialNotification,
+                                          HANDLE* aHandle) {
+  if (!aCallback || !aHandle) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  *aHandle = nullptr;
+  if (!EnsureWinRT()) {
+    return ERROR_NOT_SUPPORTED;
+  }
+  auto* subscription = new (std::nothrow)
+      InterfaceChangeSubscription(aCallback, aContext);
+  if (!subscription) {
+    return ERROR_NOT_ENOUGH_MEMORY;
+  }
+  if (!subscription->Subscribe()) {
+    subscription->Release();
+    return ERROR_NOT_SUPPORTED;
+  }
+  if (aInitialNotification) {
+    subscription->AddRef();
+    if (!::TrySubmitThreadpoolCallback(DeliverInitialNotification,
+                                       subscription, nullptr)) {
+      subscription->Release();
+    }
+  }
+  *aHandle = static_cast<INetworkStatusChangedEventHandler*>(subscription);
+  return NO_ERROR;
+}
+
+DWORD WINAPI w10m_CancelMibChangeNotify2(HANDLE aHandle) {
+  if (!aHandle) {
+    return ERROR_INVALID_HANDLE;
+  }
+  auto* subscription = static_cast<InterfaceChangeSubscription*>(
+      static_cast<INetworkStatusChangedEventHandler*>(aHandle));
+  subscription->Revoke();
+  subscription->Release();
+  return NO_ERROR;
+}
+
+// ---- Power requests ----
+
+HANDLE WINAPI w10m_PowerCreateRequest(PVOID aReason) {
+  if (!EnsureWinRT()) {
+    ::SetLastError(ERROR_NOT_SUPPORTED);
+    return INVALID_HANDLE_VALUE;
+  }
+  HSTRING_HEADER header;
+  HSTRING name;
+  IInspectable* instance = nullptr;
+  HRESULT hr = ::WindowsCreateStringReference(
+      RuntimeClass_Windows_System_Display_DisplayRequest,
+      static_cast<UINT32>(
+          wcslen(RuntimeClass_Windows_System_Display_DisplayRequest)),
+      &header, &name);
+  if (SUCCEEDED(hr)) {
+    hr = ::RoActivateInstance(name, &instance);
+  }
+  ABI::Windows::System::Display::IDisplayRequest* display = nullptr;
+  if (SUCCEEDED(hr)) {
+    hr = instance->QueryInterface(
+        __uuidof(ABI::Windows::System::Display::IDisplayRequest),
+        reinterpret_cast<void**>(&display));
+    instance->Release();
+  }
+  if (FAILED(hr)) {
+    ::SetLastError(static_cast<DWORD>(hr));
+    return INVALID_HANDLE_VALUE;
+  }
+  auto* request = new (std::nothrow) PowerRequest{display, 0};
+  if (!request) {
+    display->Release();
+    ::SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+    return INVALID_HANDLE_VALUE;
+  }
+  return request;
+}
+
+BOOL WINAPI w10m_PowerSetRequest(HANDLE aHandle, int aType) {
+  PowerRequest* request = AsPowerRequest(aHandle);
+  if (!request) {
+    return FALSE;
+  }
+  if (aType != kPowerRequestDisplayRequired) {
+    return TRUE;
+  }
+  const HRESULT hr = request->mDisplay->RequestActive();
+  if (FAILED(hr)) {
+    ::SetLastError(static_cast<DWORD>(hr));
+    return FALSE;
+  }
+  ++request->mDisplayActive;
+  return TRUE;
+}
+
+// Gecko forgets a request once it has cleared it, never closing it, so the
+// last clear frees it.
+BOOL WINAPI w10m_PowerClearRequest(HANDLE aHandle, int aType) {
+  PowerRequest* request = AsPowerRequest(aHandle);
+  if (!request) {
+    return FALSE;
+  }
+  if (aType == kPowerRequestDisplayRequired && request->mDisplayActive) {
+    const HRESULT hr = request->mDisplay->RequestRelease();
+    if (FAILED(hr)) {
+      ::SetLastError(static_cast<DWORD>(hr));
+      return FALSE;
+    }
+    --request->mDisplayActive;
+  }
+  if (!request->mDisplayActive) {
+    request->mDisplay->Release();
+    delete request;
+  }
+  return TRUE;
+}
+
+// ---- NT file calls, on the Win32 ones ----
+
+LONG NTAPI w10m_NtReadFile(HANDLE aFile, HANDLE aEvent, PVOID aApcRoutine,
+                           PVOID aApcContext, IoStatusBlock* aIo,
+                           PVOID aBuffer, ULONG aLength,
+                           const LARGE_INTEGER* aOffset, const ULONG* aKey) {
+  return TransferAt(aFile, aEvent, aIo, aOffset, false,
+                    [&](DWORD* aDone, OVERLAPPED* aOverlapped) {
+                      return ::ReadFile(aFile, aBuffer, aLength, aDone,
+                                        aOverlapped);
+                    });
+}
+
+LONG NTAPI w10m_NtWriteFile(HANDLE aFile, HANDLE aEvent, PVOID aApcRoutine,
+                            PVOID aApcContext, IoStatusBlock* aIo,
+                            const void* aBuffer, ULONG aLength,
+                            const LARGE_INTEGER* aOffset, const ULONG* aKey) {
+  return TransferAt(aFile, aEvent, aIo, aOffset, true,
+                    [&](DWORD* aDone, OVERLAPPED* aOverlapped) {
+                      return ::WriteFile(aFile, aBuffer, aLength, aDone,
+                                         aOverlapped);
+                    });
+}
+
+// NtOpenFile, for a DOS path in NT form or a name relative to an open
+// directory -- how Rust's remove_dir_all walks a tree. OBJ_DONT_REPARSE has
+// no Win32 spelling and is refused as older Windows refuses it, after which
+// that caller opens with FILE_OPEN_REPARSE_POINT alone, which CreateFile2
+// does honour.
+LONG NTAPI w10m_NtOpenFile(HANDLE* aHandle, ACCESS_MASK aAccess,
+                           const ObjectAttributes* aAttributes,
+                           IoStatusBlock* aIo, ULONG aShare, ULONG aOptions) {
+  if (!aHandle || !aAttributes || !aAttributes->ObjectName ||
+      (aAttributes->Attributes & kObjDontReparse)) {
+    return Complete(aIo, nullptr, kStatusInvalidParameter, 0);
+  }
+  *aHandle = nullptr;
+  const CountedString* objectName = aAttributes->ObjectName;
+  const size_t nameLength = objectName->Length / sizeof(WCHAR);
+  const WCHAR* nameChars = objectName->Buffer;
+
+  size_t rootLength = 0;
+  if (aAttributes->RootDirectory) {
+    rootLength = ::GetFinalPathNameByHandleW(aAttributes->RootDirectory,
+                                             nullptr, 0, FILE_NAME_NORMALIZED);
+    if (!rootLength) {
+      return Complete(aIo, nullptr, StatusFromError(::GetLastError()), 0);
+    }
+  } else {
+    // \??\C:\... is the NT spelling of \\?\C:\...
+    if (nameLength < 4 || wcsncmp(nameChars, L"\\??\\", 4) != 0) {
+      return Complete(aIo, nullptr, kStatusObjectPathSyntaxBad, 0);
+    }
+  }
+
+  WCHAR* path = static_cast<WCHAR*>(::HeapAlloc(
+      ::GetProcessHeap(), 0, (rootLength + nameLength + 2) * sizeof(WCHAR)));
+  if (!path) {
+    return Complete(aIo, nullptr, kStatusNoMemory, 0);
+  }
+  size_t at = 0;
+  if (aAttributes->RootDirectory) {
+    const DWORD written = ::GetFinalPathNameByHandleW(
+        aAttributes->RootDirectory, path, static_cast<DWORD>(rootLength),
+        FILE_NAME_NORMALIZED);
+    if (!written || written >= rootLength) {
+      const DWORD error = written ? ERROR_INSUFFICIENT_BUFFER : ::GetLastError();
+      ::HeapFree(::GetProcessHeap(), 0, path);
+      return Complete(aIo, nullptr, StatusFromError(error), 0);
+    }
+    at = written;
+    if (nameLength && path[at - 1] != L'\\') {
+      path[at++] = L'\\';
+    }
+    memcpy(path + at, nameChars, nameLength * sizeof(WCHAR));
+    at += nameLength;
+  } else {
+    memcpy(path, L"\\\\?\\", 4 * sizeof(WCHAR));
+    memcpy(path + 4, nameChars + 4, (nameLength - 4) * sizeof(WCHAR));
+    at = nameLength;
+  }
+  path[at] = L'\0';
+
+  CREATEFILE2_EXTENDED_PARAMETERS parameters = {};
+  parameters.dwSize = sizeof(parameters);
+  parameters.dwFileFlags = FILE_FLAG_BACKUP_SEMANTICS;
+  if (aOptions & kFileOpenReparsePoint) {
+    parameters.dwFileFlags |= FILE_FLAG_OPEN_REPARSE_POINT;
+  }
+  if (aOptions & kFileDeleteOnClose) {
+    parameters.dwFileFlags |= FILE_FLAG_DELETE_ON_CLOSE;
+  }
+  if (!(aOptions & (kFileSynchronousIoAlert | kFileSynchronousIoNonalert))) {
+    parameters.dwFileFlags |= FILE_FLAG_OVERLAPPED;
+  }
+  const HANDLE file =
+      ::CreateFile2(path, aAccess, aShare, OPEN_EXISTING, &parameters);
+  const DWORD openError = ::GetLastError();
+  ::HeapFree(::GetProcessHeap(), 0, path);
+  if (file == INVALID_HANDLE_VALUE) {
+    return Complete(aIo, nullptr, StatusFromError(openError), 0);
+  }
+
+  if (aOptions & (kFileDirectoryFile | kFileNonDirectoryFile)) {
+    FILE_BASIC_INFO basic = {};
+    LONG mismatch = kStatusSuccess;
+    if (!::GetFileInformationByHandleEx(file, FileBasicInfo, &basic,
+                                        sizeof(basic))) {
+      mismatch = StatusFromError(::GetLastError());
+    } else {
+      const bool isDirectory = basic.FileAttributes & FILE_ATTRIBUTE_DIRECTORY;
+      if ((aOptions & kFileDirectoryFile) && !isDirectory) {
+        mismatch = kStatusNotADirectory;
+      } else if ((aOptions & kFileNonDirectoryFile) && isDirectory) {
+        mismatch = kStatusFileIsADirectory;
+      }
+    }
+    if (mismatch != kStatusSuccess) {
+      ::CloseHandle(file);
+      return Complete(aIo, nullptr, mismatch, 0);
+    }
+  }
+
+  *aHandle = file;
+  return Complete(aIo, nullptr, kStatusSuccess, kFileOpened);
+}
+
+}  // extern "C"
+
+W10M_BIND(CoInitialize, w10m_CoInitialize);
+W10M_BIND(NotifyIpInterfaceChange, w10m_NotifyIpInterfaceChange);
+W10M_BIND(CancelMibChangeNotify2, w10m_CancelMibChangeNotify2);
+W10M_BIND(PowerCreateRequest, w10m_PowerCreateRequest);
+W10M_BIND(PowerSetRequest, w10m_PowerSetRequest);
+W10M_BIND(PowerClearRequest, w10m_PowerClearRequest);
+W10M_BIND(NtReadFile, w10m_NtReadFile);
+W10M_BIND(NtWriteFile, w10m_NtWriteFile);
+W10M_BIND(NtOpenFile, w10m_NtOpenFile);
+
 W10M_BIND(MsgWaitForMultipleObjectsEx, w10m_MsgWaitForMultipleObjectsEx);
 W10M_BIND(GetSysColor, w10m_GetSysColor);
 W10M_BIND(GetCaretBlinkTime, w10m_GetCaretBlinkTime);
@@ -728,10 +1254,69 @@ W10M_FAIL(SymFromAddr, "dbghelp.dll", BOOL, FALSE);
 // dnsapi.dll
 W10M_FAIL(DnsQuery_A, "dnsapi.dll", LONG, ERROR_NOT_SUPPORTED);
 
+// gdi32.dll -- the desktop widget's painting and GDI font paths; this port
+// draws through Direct2D and DirectWrite, and its widget is headless.
+W10M_FAIL(BitBlt, "gdi32.dll", BOOL, FALSE);
+W10M_FAIL(ChoosePixelFormat, "gdi32.dll", int, 0);
+W10M_FAIL(CreateBitmap, "gdi32.dll", INT_PTR, 0);
+W10M_FAIL(CreateCompatibleBitmap, "gdi32.dll", INT_PTR, 0);
+W10M_FAIL(CreateCompatibleDC, "gdi32.dll", INT_PTR, 0);
+W10M_FAIL(CreateDCW, "gdi32.dll", INT_PTR, 0);
+W10M_FAIL(CreateDIBSection, "gdi32.dll", INT_PTR, 0);
+W10M_FAIL(CreateDIBitmap, "gdi32.dll", INT_PTR, 0);
+W10M_FAIL(CreateFontIndirectW, "gdi32.dll", INT_PTR, 0);
+W10M_FAIL(CreateRectRgn, "gdi32.dll", INT_PTR, 0);
+W10M_FAIL(CreateSolidBrush, "gdi32.dll", INT_PTR, 0);
+W10M_FAIL(DeleteDC, "gdi32.dll", BOOL, FALSE);
+W10M_FAIL(DeleteObject, "gdi32.dll", BOOL, FALSE);
+W10M_FAIL(ExtCreateRegion, "gdi32.dll", INT_PTR, 0);
+W10M_FAIL(ExtSelectClipRgn, "gdi32.dll", int, ERROR);
+W10M_FAIL(ExtTextOutW, "gdi32.dll", BOOL, FALSE);
+W10M_FAIL(GdiFlush, "gdi32.dll", BOOL, FALSE);
+W10M_FAIL(GetCharWidth32A, "gdi32.dll", BOOL, FALSE);
+W10M_FAIL(GetClipBox, "gdi32.dll", int, ERROR);
+W10M_FAIL(GetClipRgn, "gdi32.dll", int, -1);
+W10M_FAIL(GetCurrentObject, "gdi32.dll", INT_PTR, 0);
+W10M_FAIL(GetDIBits, "gdi32.dll", int, 0);
+W10M_FAIL(GetFontData, "gdi32.dll", DWORD, GDI_ERROR);
+W10M_FAIL(GetFontUnicodeRanges, "gdi32.dll", DWORD, 0);
+W10M_FAIL(GetGlyphIndicesW, "gdi32.dll", DWORD, GDI_ERROR);
+W10M_FAIL(GetGlyphOutlineW, "gdi32.dll", DWORD, GDI_ERROR);
+W10M_FAIL(GetGraphicsMode, "gdi32.dll", int, 0);
+W10M_FAIL(GetObjectW, "gdi32.dll", int, 0);
+W10M_FAIL(GetOutlineTextMetricsA, "gdi32.dll", UINT, 0);
+W10M_FAIL(GetPixel, "gdi32.dll", DWORD, CLR_INVALID);
+W10M_FAIL(GetRandomRgn, "gdi32.dll", int, -1);
+W10M_FAIL(GetRegionData, "gdi32.dll", DWORD, 0);
+W10M_FAIL(GetRgnBox, "gdi32.dll", int, ERROR);
+W10M_FAIL(GetStockObject, "gdi32.dll", INT_PTR, 0);
+W10M_FAIL(GetTextMetricsW, "gdi32.dll", BOOL, FALSE);
+W10M_FAIL(GetWorldTransform, "gdi32.dll", BOOL, FALSE);
+W10M_FAIL(IntersectClipRect, "gdi32.dll", int, ERROR);
+W10M_FAIL(ModifyWorldTransform, "gdi32.dll", BOOL, FALSE);
+W10M_FAIL(OffsetRgn, "gdi32.dll", int, ERROR);
+W10M_FAIL(RestoreDC, "gdi32.dll", BOOL, FALSE);
+W10M_FAIL(SaveDC, "gdi32.dll", int, 0);
+W10M_FAIL(SelectClipRgn, "gdi32.dll", int, ERROR);
+W10M_FAIL(SelectObject, "gdi32.dll", INT_PTR, 0);
+W10M_FAIL(SetBkMode, "gdi32.dll", int, 0);
+W10M_FAIL(SetGraphicsMode, "gdi32.dll", int, 0);
+W10M_FAIL(SetMapMode, "gdi32.dll", int, 0);
+W10M_FAIL(SetPixelFormat, "gdi32.dll", BOOL, FALSE);
+W10M_FAIL(SetTextAlign, "gdi32.dll", UINT, GDI_ERROR);
+W10M_FAIL(SetTextColor, "gdi32.dll", DWORD, CLR_INVALID);
+W10M_FAIL(SetWorldTransform, "gdi32.dll", BOOL, FALSE);
+W10M_FAIL(StretchDIBits, "gdi32.dll", int, 0);
+W10M_FAIL(SwapBuffers, "gdi32.dll", BOOL, FALSE);
+
 // hid.dll
 W10M_FAIL(HidD_FreePreparsedData, "hid.dll", BOOLEAN, FALSE);
 W10M_FAIL(HidD_GetPreparsedData, "hid.dll", BOOLEAN, FALSE);
 W10M_FAIL(HidP_GetCaps, "hid.dll", LONG, static_cast<LONG>(0xC0110001L));
+
+// iphlpapi.dll
+W10M_FAIL(GetIpInterfaceTable, "iphlpapi.dll", DWORD, ERROR_NOT_SUPPORTED);
+W10M_FAIL(if_indextoname, "iphlpapi.dll", INT_PTR, 0);
 
 // kernel32.dll
 W10M_FAIL(CancelSynchronousIo, "kernel32.dll", BOOL, FALSE);
@@ -766,9 +1351,30 @@ W10M_FAIL(NtQueryDirectoryObject, "ntdll.dll", LONG, static_cast<LONG>(0xC000000
 W10M_FAIL(NtQueryObject, "ntdll.dll", LONG, static_cast<LONG>(0xC0000002L));
 W10M_FAIL(NtQuerySystemInformation, "ntdll.dll", LONG, static_cast<LONG>(0xC0000002L));
 
+// ole32.dll -- OLE's clipboard and drag and drop, for the desktop widget;
+// the shell's ClipboardBridge does the clipboard here, over WinRT.
+W10M_FAIL(CoAllowSetForegroundWindow, "ole32.dll", HRESULT, static_cast<HRESULT>(0x80004001L));
+W10M_FAIL(CoGetCallerTID, "ole32.dll", HRESULT, static_cast<HRESULT>(0x80004001L));
+W10M_FAIL(DoDragDrop, "ole32.dll", HRESULT, static_cast<HRESULT>(0x80004001L));
+W10M_FAIL(OleDuplicateData, "ole32.dll", INT_PTR, 0);
+W10M_FAIL(OleFlushClipboard, "ole32.dll", HRESULT, static_cast<HRESULT>(0x80004001L));
+W10M_FAIL(OleGetClipboard, "ole32.dll", HRESULT, static_cast<HRESULT>(0x80004001L));
+W10M_FAIL(OleInitialize, "ole32.dll", HRESULT, static_cast<HRESULT>(0x80004001L));
+W10M_FAIL(OleQueryLinkFromData, "ole32.dll", HRESULT, static_cast<HRESULT>(0x80004001L));
+W10M_FAIL(OleSetClipboard, "ole32.dll", HRESULT, static_cast<HRESULT>(0x80004001L));
+W10M_FAIL(OleUninitialize, "ole32.dll", INT_PTR, 0);
+W10M_FAIL(RegisterDragDrop, "ole32.dll", HRESULT, static_cast<HRESULT>(0x80004001L));
+W10M_FAIL(ReleaseStgMedium, "ole32.dll", INT_PTR, 0);
+W10M_FAIL(RevokeDragDrop, "ole32.dll", HRESULT, static_cast<HRESULT>(0x80004001L));
+
 // oleacc.dll
 W10M_FAIL(CreateStdAccessibleObject, "oleacc.dll", HRESULT, static_cast<HRESULT>(0x80004001L));
 W10M_FAIL(LresultFromObject, "oleacc.dll", INT_PTR, static_cast<HRESULT>(0x80004001L));
+
+// oleaut32.dll -- imported by ordinal, linked by name.
+W10M_FAIL(CreateStdDispatch, "oleaut32.dll", HRESULT, static_cast<HRESULT>(0x80004001L));
+W10M_FAIL(DispGetIDsOfNames, "oleaut32.dll", HRESULT, static_cast<HRESULT>(0x80004001L));
+W10M_FAIL(OleCreatePropertyFrame, "oleaut32.dll", HRESULT, static_cast<HRESULT>(0x80004001L));
 
 // propsys.dll
 W10M_FAIL(PropVariantToString, "propsys.dll", HRESULT, static_cast<HRESULT>(0x80004001L));
@@ -790,6 +1396,11 @@ W10M_FAIL(SetupDiGetDeviceInterfaceDetailW, "setupapi.dll", BOOL, FALSE);
 W10M_FAIL(SetupDiGetDevicePropertyW, "setupapi.dll", BOOL, FALSE);
 W10M_FAIL(SetupDiGetDeviceRegistryPropertyW, "setupapi.dll", BOOL, FALSE);
 W10M_FAIL(SetupDiOpenDevRegKey, "setupapi.dll", INT_PTR, -1);
+
+// shcore.dll -- per-monitor DPI, asked of a monitor handle the headless
+// widget never has; callers keep the 96 they start with.
+W10M_FAIL(GetDpiForMonitor, "shcore.dll", HRESULT, static_cast<HRESULT>(0x80004001L));
+W10M_FAIL(GetScaleFactorForMonitor, "shcore.dll", HRESULT, static_cast<HRESULT>(0x80004001L));
 
 // shell32.dll
 W10M_FAIL(DragQueryFileW, "shell32.dll", UINT, 0);
@@ -820,6 +1431,19 @@ W10M_FAIL(PathUnExpandEnvStringsW, "shlwapi.dll", BOOL, FALSE);
 
 // urlmon.dll
 W10M_FAIL(CoInternetParseUrl, "urlmon.dll", HRESULT, static_cast<HRESULT>(0x80004001L));
+
+// user32.dll -- the Win32 clipboard and monitors, for the desktop widget.
+W10M_FAIL(CloseClipboard, "user32.dll", BOOL, FALSE);
+W10M_FAIL(DisplayConfigGetDeviceInfo, "user32.dll", LONG, ERROR_NOT_SUPPORTED);
+W10M_FAIL(EnumDisplaySettingsW, "user32.dll", BOOL, FALSE);
+W10M_FAIL(GetClipboardFormatNameW, "user32.dll", int, 0);
+W10M_FAIL(IsClipboardFormatAvailable, "user32.dll", BOOL, FALSE);
+W10M_FAIL(MonitorFromPoint, "user32.dll", INT_PTR, 0);
+W10M_FAIL(MonitorFromRect, "user32.dll", INT_PTR, 0);
+W10M_FAIL(MonitorFromWindow, "user32.dll", INT_PTR, 0);
+W10M_FAIL(OpenClipboard, "user32.dll", BOOL, FALSE);
+W10M_FAIL(RegisterClipboardFormatW, "user32.dll", UINT, 0);
+W10M_FAIL(SystemParametersInfoA, "user32.dll", BOOL, FALSE);
 
 // userenv.dll
 W10M_FAIL(CreateEnvironmentBlock, "userenv.dll", BOOL, FALSE);

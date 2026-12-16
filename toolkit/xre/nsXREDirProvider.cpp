@@ -784,8 +784,20 @@ static nsresult GetShellFolderPath(KNOWNFOLDERID folder, nsAString& _retval) {
   PWSTR path = nullptr;
 
   if (!SUCCEEDED(SHGetKnownFolderPath(folder, flags, NULL, &path))) {
+#if defined(GECKO_W10M)
+    GeckoW10mNote("dirs: SHGetKnownFolderPath failed");
+#endif
     return NS_ERROR_NOT_AVAILABLE;
   }
+
+#if defined(GECKO_W10M)
+  {
+    char note[MAX_PATH + 64];
+    snprintf(note, sizeof(note), "dirs: SHGetKnownFolderPath {%08lx}=%ls",
+             folder.Data1, path);
+    GeckoW10mNote(note);
+  }
+#endif
 
   _retval = nsDependentString(path);
   CoTaskMemFree(path);

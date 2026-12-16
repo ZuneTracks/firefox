@@ -1124,6 +1124,10 @@ nsTArray<uint8_t> gfxWindowsPlatform::GetPlatformCMSOutputProfileData() {
   return GetPlatformCMSOutputProfileData_Impl();
 }
 
+#if defined(GECKO_W10M)
+extern "C" void GeckoW10mNote(const char* aText);
+#endif
+
 nsTArray<uint8_t> gfxWindowsPlatform::GetPlatformCMSOutputProfileData_Impl() {
   static nsTArray<uint8_t> sCached = [&] {
     // Check override pref first:
@@ -1147,6 +1151,16 @@ nsTArray<uint8_t> gfxWindowsPlatform::GetPlatformCMSOutputProfileData_Impl() {
     bool getProfileResult = ::GetICMProfileW(dc, &profilePathLen, profilePath);
 
     ::ReleaseDC(nullptr, dc);
+
+#if defined(GECKO_W10M)
+    {
+      char note[MAX_PATH + 64];
+      snprintf(note, sizeof(note), "display: GetICMProfileW=%d path=%ls",
+               int(getProfileResult),
+               getProfileResult ? profilePath : L"");
+      GeckoW10mNote(note);
+    }
+#endif
 
     if (!getProfileResult) {
       return nsTArray<uint8_t>();

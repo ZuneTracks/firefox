@@ -48,3 +48,13 @@ DUMP_SYMBOLS_FLAGS += ["--count-ctors"]
 # in the on-device log into a function name. See tools/symbolize.py.
 if CONFIG["MOZ_UWP"]:
     LDFLAGS += ["-MAP:xul.map"]
+
+    # Bind the user32 functions the Store allows only through an API set to
+    # that API set; see w10m_apiset_lib.py.
+    GeneratedFile(
+        "w10m-sysparams.def",
+        "w10m-sysparams.lib",
+        script="w10m_apiset_lib.py",
+        flags=["w10m-sysparams.lib"],
+    )
+    LDFLAGS += ["w10m-sysparams.lib"]

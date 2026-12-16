@@ -5,6 +5,11 @@
 #include "DisplayConfigWindows.h"
 
 #include <windows.h>
+#include <stdio.h>
+
+#if defined(GECKO_W10M)
+extern "C" void GeckoW10mNote(const char* aText);
+#endif
 
 namespace mozilla {
 namespace gfx {
@@ -44,6 +49,15 @@ optional<DisplayConfig> GetDisplayConfig() {
 
 bool HasScaledResolution() {
   auto config = GetDisplayConfig();
+#if defined(GECKO_W10M)
+  {
+    char note[96];
+    snprintf(note, sizeof(note), "display: QueryDisplayConfig=%s paths=%u",
+             config ? "ok" : "fail",
+             config ? unsigned(config->mPaths.size()) : 0u);
+    GeckoW10mNote(note);
+  }
+#endif
   if (config) {
     for (auto& path : config->mPaths) {
       auto& modes = config->mModes;

@@ -220,6 +220,10 @@ void WinUtils::Log(const char* fmt, ...) {
   delete[] buffer;
 }
 
+#if defined(GECKO_W10M)
+extern "C" void GeckoW10mNote(const char* aText);
+#endif
+
 // static
 float WinUtils::SystemDPI() {
   // The result of GetDeviceCaps won't change dynamically, as it predates
@@ -230,6 +234,12 @@ float WinUtils::SystemDPI() {
     HDC screenDC = GetDC(nullptr);
     dpi = GetDeviceCaps(screenDC, LOGPIXELSY);
     ReleaseDC(nullptr, screenDC);
+#if defined(GECKO_W10M)
+    char note[96];
+    snprintf(note, sizeof(note), "display: GetDeviceCaps(LOGPIXELSY)=%d dc=%s",
+             int(dpi), screenDC ? "yes" : "no");
+    GeckoW10mNote(note);
+#endif
   }
 
   // Bug 1012487 - dpi can be 0 when the Screen DC is used off the
