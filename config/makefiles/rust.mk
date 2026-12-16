@@ -203,8 +203,13 @@ export CXXFLAGS_$(rust_host_cc_env_name)=$(HOST_CXX_BASE_FLAGS) $(COMPUTED_HOST_
 # LTO flags to fill in for what the cc crate doesn't handle
 # (e.g. -pgo-temporal-instrumentation)
 # We can't use LTO flags with GCC, though: https://github.com/rust-lang/rust/issues/138681
+# Nor without cross-language LTO: the C in a crate would come out as bitcode
+# that only rustc's linker plugin could use (and llvm-lib refuses to archive
+# it for thumbv7), while the crate itself is ordinary object code.
 ifneq (,$(filter clang%,$(CC_TYPE)))
+ifdef MOZ_LTO_RUST_CROSS
 RUST_LTO_CFLAGS=$(MOZ_LTO_CFLAGS)
+endif
 endif
 export CFLAGS_$(rust_cc_env_name)=$(CC_BASE_FLAGS) $(RUST_LTO_CFLAGS) $(COMPUTED_CFLAGS) $(RUST_PGO_CFLAGS)
 export CXXFLAGS_$(rust_cc_env_name)=$(CXX_BASE_FLAGS) $(RUST_LTO_CFLAGS) $(COMPUTED_CXXFLAGS) $(RUST_PGO_CFLAGS)
