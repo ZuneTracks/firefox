@@ -19,7 +19,9 @@
 //    Win32 calls answered over WinRT -- interface change notification over
 //    NetworkInformation, the display power request over DisplayRequest --
 //    and some are the NT file calls Rust's std makes, answered over
-//    CreateFile2, ReadFile and WriteFile;
+//    CreateFile2, ReadFile and WriteFile. The screen's device context answers
+//    from what the shell read of DisplayInformation, and the known folders
+//    are the app container's own;
 //  - on the device, and desktop-only work this port never does -- MSI,
 //    services, the shell's file dialogs and tray, HID, job objects: failed up
 //    front, the way they would on a device without the library, and logged
@@ -48,6 +50,8 @@
 #include <windows.system.display.h>
 
 #include <new>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
 
@@ -56,6 +60,7 @@
 #endif
 
 extern "C" void GeckoW10mRecordStub(const char* aDll, const char* aProc);
+extern "C" void GeckoW10mNote(const char* aText);
 extern "C" DWORD WINAPI GeckoW10mStoreMsgWaitForMultipleObjectsEx(
     DWORD aCount, const HANDLE* aHandles, DWORD aMilliseconds, DWORD aWakeMask,
     DWORD aFlags);
@@ -929,6 +934,214 @@ LONG NTAPI w10m_NtOpenFile(HANDLE* aHandle, ACCESS_MASK aAccess,
   return Complete(aIo, nullptr, kStatusSuccess, kFileOpened);
 }
 
+// ---- The screen's device context, from what the shell knows of the screen --
+//
+// The engine is headless: no window it opens is ever drawn by GDI, and every
+// other GDI call is already answered without a device context. What it still
+// asks a DC for is the screen itself -- its density above all, which
+// WinUtils::SystemDPI turns into the scale of everything. The shell reads
+// DisplayInformation on the UI thread and leaves the logical DPI in
+// GECKO_W10M_LOGICAL_DPI (MainPage.cpp); the size is GetSystemMetrics', on
+// the sysparams API set. Any other DC -- a printer's, a memory DC -- was never
+// created here, and answers as an invalid handle does.
+
+#define W10M_SCREEN_DC (reinterpret_cast<HDC>(static_cast<UINT_PTR>(0x5743)))
+
+static int w10m_ScreenDpi() {
+  static volatile LONG cached = 0;
+  LONG dpi = cached;
+  if (!dpi) {
+    wchar_t text[16] = {};
+    const DWORD n = ::GetEnvironmentVariableW(L"GECKO_W10M_LOGICAL_DPI", text,
+                                              ARRAYSIZE(text));
+    dpi = (n > 0 && n < ARRAYSIZE(text)) ? wcstol(text, nullptr, 10) : 0;
+    if (dpi <= 0 || dpi > 2000) {
+      dpi = USER_DEFAULT_SCREEN_DPI;
+    }
+    ::InterlockedExchange(&cached, dpi);
+  }
+  return dpi;
+}
+
+HDC WINAPI w10m_GetDC(HWND aWindow) { return W10M_SCREEN_DC; }
+
+int WINAPI w10m_ReleaseDC(HWND aWindow, HDC aDC) {
+  return aDC == W10M_SCREEN_DC ? 1 : 0;
+}
+
+int WINAPI w10m_GetDeviceCaps(HDC aDC, int aIndex) {
+  if (aDC != W10M_SCREEN_DC) {
+    ::SetLastError(ERROR_INVALID_HANDLE);
+    return 0;
+  }
+  switch (aIndex) {
+    case LOGPIXELSX:
+    case LOGPIXELSY:
+      return w10m_ScreenDpi();
+    case TECHNOLOGY:
+      return DT_RASDISPLAY;
+    case BITSPIXEL:
+      return 32;
+    case PLANES:
+      return 1;
+    case NUMCOLORS:
+      return -1;
+    case HORZRES:
+    case DESKTOPHORZRES:
+      return ::GetSystemMetrics(SM_CXSCREEN);
+    case VERTRES:
+    case DESKTOPVERTRES:
+      return ::GetSystemMetrics(SM_CYSCREEN);
+    case VREFRESH:
+      return 60;
+    default:
+      return 0;
+  }
+}
+
+// A phone's panel has no colour profile; both phones answered "none" when
+// asked the desktop way, and gfxWindowsPlatform then uses sRGB.
+BOOL WINAPI w10m_GetICMProfileW(HDC aDC, LPDWORD aSize, LPWSTR aName) {
+  ::SetLastError(ERROR_FILE_NOT_FOUND);
+  return FALSE;
+}
+
+// The display configuration (CCD) describes desktop monitors and their
+// scalers. A phone app is shown on one panel at its native mode, so there is
+// no configuration to read: no scaled resolution, and no DirectComposition
+// decision that hangs on one.
+LONG WINAPI w10m_GetDisplayConfigBufferSizes(UINT32 aFlags, UINT32* aPaths,
+                                              UINT32* aModes) {
+  if (aPaths) *aPaths = 0;
+  if (aModes) *aModes = 0;
+  return ERROR_NOT_SUPPORTED;
+}
+
+LONG WINAPI w10m_QueryDisplayConfig(UINT32 aFlags, UINT32* aPaths,
+                                    void* aPathInfo, UINT32* aModes,
+                                    void* aModeInfo, void* aTopology) {
+  return ERROR_NOT_SUPPORTED;
+}
+
+// ---- Known folders: the app container's own ----
+//
+// The only folders the engine may use are the container's: LocalAppData is
+// its AC folder and RoamingAppData is AC\Roaming -- exactly what the shell
+// answered on both phones. GetTempPathW is AC\Temp in a container, so AC is
+// its parent. Three system folders come from the environment (below); any
+// other folder is outside the package and answered as missing, which
+// callers already treat as "no such folder".
+
+static const GUID kW10mLocalAppData = {
+    0xF1B32785, 0x6FBA, 0x4FCF, {0x9D, 0x55, 0x7B, 0x8E, 0x7F, 0x15, 0x70, 0x91}};
+static const GUID kW10mRoamingAppData = {
+    0x3EB685DB, 0x65F9, 0x4CF6, {0xA0, 0x3A, 0xE3, 0xEF, 0x65, 0x72, 0x9F, 0x3D}};
+
+// Three system folders the engine asks for at startup (the home directory,
+// the Windows directory, ProgramData) are in the process environment the
+// system gives every app, so they are answered from there, as the shell did.
+static const GUID kW10mProfile = {
+    0x5E6C858F, 0x0E22, 0x4760, {0x9A, 0xFE, 0xEA, 0x33, 0x17, 0xB6, 0x71, 0x73}};
+static const GUID kW10mWindows = {
+    0xF38BF404, 0x1D43, 0x42F2, {0x93, 0x05, 0x67, 0xDE, 0x0B, 0x28, 0xFC, 0x23}};
+static const GUID kW10mProgramData = {
+    0x62AB5D82, 0xFDC1, 0x4DC3, {0xA9, 0xDD, 0x07, 0x0D, 0x1D, 0x49, 0x5D, 0x97}};
+
+static HRESULT w10m_FolderFromEnvironment(const wchar_t* aName,
+                                          const wchar_t* aFallback,
+                                          PWSTR* aPath) {
+  wchar_t value[MAX_PATH + 1] = {};
+  DWORD n = ::GetEnvironmentVariableW(aName, value, ARRAYSIZE(value));
+  if ((n == 0 || n >= ARRAYSIZE(value)) && aFallback) {
+    n = ::GetEnvironmentVariableW(aFallback, value, ARRAYSIZE(value));
+  }
+  if (n == 0 || n >= ARRAYSIZE(value)) {
+    return HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND);
+  }
+  while (n > 3 && value[n - 1] == L'\\') {
+    value[--n] = L'\0';
+  }
+  auto* out = static_cast<wchar_t*>(::CoTaskMemAlloc((n + 1) * sizeof(wchar_t)));
+  if (!out) {
+    return E_OUTOFMEMORY;
+  }
+  wcscpy_s(out, n + 1, value);
+  *aPath = out;
+  return S_OK;
+}
+
+HRESULT WINAPI w10m_SHGetKnownFolderPath(const GUID& aId, DWORD aFlags,
+                                         HANDLE aToken, PWSTR* aPath) {
+  if (!aPath) {
+    return E_INVALIDARG;
+  }
+  *aPath = nullptr;
+  const wchar_t* envName = nullptr;
+  const wchar_t* envFallback = nullptr;
+  if (IsEqualGUID(aId, kW10mProfile)) {
+    envName = L"USERPROFILE";
+  } else if (IsEqualGUID(aId, kW10mWindows)) {
+    envName = L"SystemRoot";
+    envFallback = L"windir";
+  } else if (IsEqualGUID(aId, kW10mProgramData)) {
+    envName = L"ProgramData";
+    envFallback = L"ALLUSERSPROFILE";
+  }
+  if (envName) {
+    HRESULT hr = w10m_FolderFromEnvironment(envName, envFallback, aPath);
+    static volatile LONG notedEnv = 0;
+    if (::InterlockedIncrement(&notedEnv) <= 6) {
+      char note[MAX_PATH + 64];
+      snprintf(note, sizeof(note), "dirs: known folder {%08lx} from %ls: %ls",
+               static_cast<unsigned long>(aId.Data1), envName,
+               SUCCEEDED(hr) ? *aPath : L"(not set)");
+      GeckoW10mNote(note);
+    }
+    return hr;
+  }
+  const bool local = IsEqualGUID(aId, kW10mLocalAppData);
+  const bool roaming = IsEqualGUID(aId, kW10mRoamingAppData);
+  if (!local && !roaming) {
+    static volatile LONG noted = 0;
+    if (::InterlockedIncrement(&noted) <= 16) {
+      char note[64];
+      snprintf(note, sizeof(note), "dirs: no known folder {%08lx}",
+               static_cast<unsigned long>(aId.Data1));
+      GeckoW10mNote(note);
+    }
+    return HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND);
+  }
+
+  wchar_t temp[MAX_PATH + 1] = {};
+  DWORD n = ::GetTempPathW(ARRAYSIZE(temp), temp);
+  if (n == 0 || n >= ARRAYSIZE(temp)) {
+    return HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND);
+  }
+  while (n > 0 && temp[n - 1] == L'\\') {
+    temp[--n] = L'\0';
+  }
+  wchar_t* leaf = wcsrchr(temp, L'\\');
+  if (!leaf || _wcsicmp(leaf + 1, L"Temp") != 0) {
+    return HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND);
+  }
+  *leaf = L'\0';
+
+  const wchar_t* suffix = roaming ? L"\\Roaming" : L"";
+  const size_t length = wcslen(temp) + wcslen(suffix) + 1;
+  auto* out = static_cast<wchar_t*>(::CoTaskMemAlloc(length * sizeof(wchar_t)));
+  if (!out) {
+    return E_OUTOFMEMORY;
+  }
+  wcscpy_s(out, length, temp);
+  wcscat_s(out, length, suffix);
+  constexpr DWORD kCreate = 0x00008000;  // KF_FLAG_CREATE
+  if (aFlags & kCreate) {
+    ::CreateDirectoryW(out, nullptr);
+  }
+  *aPath = out;
+  return S_OK;
+}
+
 }  // extern "C"
 
 W10M_BIND(CoInitialize, w10m_CoInitialize);
@@ -940,6 +1153,13 @@ W10M_BIND(PowerClearRequest, w10m_PowerClearRequest);
 W10M_BIND(NtReadFile, w10m_NtReadFile);
 W10M_BIND(NtWriteFile, w10m_NtWriteFile);
 W10M_BIND(NtOpenFile, w10m_NtOpenFile);
+W10M_BIND(GetDC, w10m_GetDC);
+W10M_BIND(ReleaseDC, w10m_ReleaseDC);
+W10M_BIND(GetDeviceCaps, w10m_GetDeviceCaps);
+W10M_BIND(GetICMProfileW, w10m_GetICMProfileW);
+W10M_BIND(GetDisplayConfigBufferSizes, w10m_GetDisplayConfigBufferSizes);
+W10M_BIND(QueryDisplayConfig, w10m_QueryDisplayConfig);
+W10M_BIND(SHGetKnownFolderPath, w10m_SHGetKnownFolderPath);
 
 W10M_BIND(MsgWaitForMultipleObjectsEx, w10m_MsgWaitForMultipleObjectsEx);
 W10M_BIND(GetSysColor, w10m_GetSysColor);
