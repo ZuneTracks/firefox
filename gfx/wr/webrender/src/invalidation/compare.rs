@@ -18,6 +18,31 @@ use crate::invalidation::vert_buffer::VertRange;
 use peek_poke::{PeekPoke, peek_from_slice};
 
 
+/// GeckoW10m: the opacity bindings that invalidated tiles since the composite
+/// stats last wrote them down (renderer::gecko_w10m_composite_stats): what
+/// changed, how many times, and the latest values.
+pub static GECKO_W10M_OPACITY: std::sync::Mutex<Vec<(String, u32, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn gecko_w10m_note_opacity(prev: &OpacityBinding, curr: &OpacityBinding, value: Option<f32>) {
+    let (key, last) = match (prev, curr) {
+        (Binding::Value(a), Binding::Value(b)) => ("value".to_string(), format!("{:.2}->{:.2}", a, b)),
+        (Binding::Binding(a), Binding::Binding(b)) if a == b => (
+            format!("binding {:?}", a),
+            value.map_or("none".to_string(), |v| format!("{:.2}", v)),
+        ),
+        _ => ("kind".to_string(), format!("{:?}->{:?}", prev, curr)),
+    };
+    if let Ok(mut seen) = GECKO_W10M_OPACITY.lock() {
+        if let Some(entry) = seen.iter_mut().find(|e| e.0 == key) {
+            entry.1 += 1;
+            entry.2 = last;
+        } else if seen.len() < 8 {
+            seen.push((key, 1, last));
+        }
+    }
+}
+
 /// Information about the state of a binding.
 #[derive(Debug)]
 pub struct BindingInfo<T> {
@@ -223,10 +248,16 @@ impl<'a> PrimitiveComparer<'a> {
                 }
                 (PrimitiveDependency::OpacityBinding { binding: prev }, PrimitiveDependency::OpacityBinding { binding: curr }) => {
                     if prev != curr {
+                        gecko_w10m_note_opacity(&prev, &curr, None);
                         return PrimitiveCompareResult::OpacityBinding;
                     }
                     if let OpacityBinding::Binding(id) = curr {
                         if self.opacity_bindings.get(id).map_or(true, |info| info.changed) {
+                            gecko_w10m_note_opacity(
+                                &prev,
+                                &curr,
+                                self.opacity_bindings.get(id).map(|info| info.value),
+                            );
                             return PrimitiveCompareResult::OpacityBinding;
                         }
                     }

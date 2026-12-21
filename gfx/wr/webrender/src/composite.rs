@@ -787,6 +787,17 @@ impl CompositeState {
     }
 
     /// Calculate the device-space rect of a local compositor surface rect
+    /// Like get_device_rect, but None for an index this state has no
+    /// transform for (GeckoW10m: the composite diagnostics must not panic).
+    pub fn try_get_device_rect(
+        &self,
+        local_rect: &PictureRect,
+        transform_index: CompositorTransformIndex,
+    ) -> Option<DeviceRect> {
+        let transform = self.transforms.get(transform_index.0)?;
+        Some(transform.local_to_device.map_rect(&local_rect).round())
+    }
+
     pub fn get_device_rect(
         &self,
         local_rect: &PictureRect,

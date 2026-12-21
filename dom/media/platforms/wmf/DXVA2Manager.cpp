@@ -822,6 +822,23 @@ D3D11DXVA2Manager::Init(layers::KnowsCompositor* aKnowsCompositor,
     }
   }
   mTextureClientAllocator->SetMaxPoolSize(5);
+#if defined(GECKO_W10M)
+  if (!DeviceManagerDx::Get()->TextureSharingWorks() &&
+      mDevice == DeviceManagerDx::Get()->GetCompositorDevice()) {
+    if (uint32_t age = StaticPrefs::media_wmf_gecko_w10m_recycle_min_age_ms()) {
+      mTextureClientAllocator->SetW10mMinRecycleAge(age);
+      mTextureClientAllocator->SetMaxPoolSize(10);
+      static Atomic<bool> sAgeNoted(false);
+      if (!sAgeNoted.exchange(true)) {
+        nsPrintfCString note(
+            "media: converted frames reuse a texture only %u ms after the "
+            "compositor hands it back",
+            age);
+        GeckoW10mNote(note.get());
+      }
+    }
+  }
+#endif
 
   glean::media::decoder_backend_used.AccumulateSingleSample(
       uint32_t(media::MediaDecoderBackend::WMFDXVA2D3D11));
@@ -1659,6 +1676,41 @@ HRESULT D3D11DXVA2Manager::CopyTextureToImage(
     if (w10mOnGpu) {
       static Atomic<uint32_t, Relaxed> sSeq(0);
       const uint32_t seq = ++sSeq;
+      {
+        // How soon textures come back: a texture written again only a few
+        // conversions after its last one was handed back while frames after
+        // it were still waiting to be shown.
+        static Atomic<uint32_t, Relaxed> sConversions(0);
+        static Atomic<uint32_t, Relaxed> sSoon(0);
+        static Atomic<uint32_t, Relaxed> sMinGap(UINT32_MAX);
+        static Atomic<uint32_t, Relaxed> sGapNotes(0);
+        uint32_t prev = 0;
+        UINT prevSize = sizeof(prev);
+        if (SUCCEEDED(texture->GetPrivateData(kGeckoW10mFrameSeq, &prevSize,
+                                              &prev)) &&
+            prevSize == sizeof(prev) && prev) {
+          const uint32_t gap = seq - prev;
+          if (gap < sMinGap) {
+            sMinGap = gap;
+          }
+          if (gap <= 4) {
+            ++sSoon;
+          }
+        }
+        if (++sConversions == 300) {
+          if (++sGapNotes <= 10) {
+            nsPrintfCString note(
+                "media: 300 conversions; %u wrote a texture 4 or fewer "
+                "conversions after its last, closest %u",
+                uint32_t(sSoon),
+                sMinGap == UINT32_MAX ? 0 : uint32_t(sMinGap));
+            GeckoW10mNote(note.get());
+          }
+          sConversions = 0;
+          sSoon = 0;
+          sMinGap = UINT32_MAX;
+        }
+      }
       texture->SetPrivateData(kGeckoW10mFrameSeq, sizeof(seq), &seq);
       if (w10mSync != 0) {
         WaitForConvertedFrame();

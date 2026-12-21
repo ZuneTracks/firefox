@@ -111,6 +111,40 @@ pub enum InvalidationReason {
     CancelUnderlay,
 }
 
+/// GeckoW10m: why tiles were invalidated (the first reason a tile had in a
+/// frame), and what differed in the primitives of tiles invalidated for their
+/// content, since the composite stats last wrote them down
+/// (renderer::gecko_w10m_composite_stats).
+pub static GECKO_W10M_INVALIDATIONS: [std::sync::atomic::AtomicU32; 11] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; 11];
+pub static GECKO_W10M_PRIM_CHANGES: [std::sync::atomic::AtomicU32; 6] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; 6];
+pub const GECKO_W10M_INVALIDATION_NAMES: [&str; 11] = [
+    "background", "surface opacity", "no texture", "no surface", "prim count",
+    "content", "compositor kind", "valid rect", "scale", "surface content",
+    "cancel underlay",
+];
+pub const GECKO_W10M_PRIM_CHANGE_NAMES: [&str; 6] =
+    ["equal", "descriptor", "clip", "image", "opacity binding", "color binding"];
+
+impl InvalidationReason {
+    pub fn gecko_w10m_index(&self) -> usize {
+        match self {
+            InvalidationReason::BackgroundColor => 0,
+            InvalidationReason::SurfaceOpacityChanged => 1,
+            InvalidationReason::NoTexture => 2,
+            InvalidationReason::NoSurface => 3,
+            InvalidationReason::PrimCount => 4,
+            InvalidationReason::Content => 5,
+            InvalidationReason::CompositorKindChanged => 6,
+            InvalidationReason::ValidRectChanged => 7,
+            InvalidationReason::ScaleChanged => 8,
+            InvalidationReason::SurfaceContentChanged => 9,
+            InvalidationReason::CancelUnderlay => 10,
+        }
+    }
+}
+
 /// The result of a primitive dependency comparison. Size is a u8
 /// since this is a hot path in the code, and keeping the data small
 /// is a performance win.

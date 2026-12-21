@@ -547,6 +547,11 @@ D3D11TextureData* D3D11TextureData::Create(IntSize aSize, SurfaceFormat aFormat,
       device == DeviceManagerDx::Get()->GetCompositorDevice();
   if (unshared) {
     newDesc.MiscFlags = 0;
+    // B8G8R8X8 is not a sure render target or video processor output at
+    // feature level 9_3; opaque frames are written with alpha 1 into BGRA.
+    if (newDesc.Format == DXGI_FORMAT_B8G8R8X8_UNORM) {
+      newDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    }
   }
 #else
   const bool unshared = false;

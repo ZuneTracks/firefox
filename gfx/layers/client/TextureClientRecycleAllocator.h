@@ -7,6 +7,11 @@
 
 #include <map>
 #include <stack>
+#if defined(GECKO_W10M)
+#  include <deque>
+#  include <utility>
+#  include "mozilla/TimeStamp.h"
+#endif
 
 #include "TextureClient.h"
 #include "mozilla/Mutex.h"
@@ -130,6 +135,18 @@ class TextureClientRecycleAllocator : public ITextureClientRecycleAllocator {
 
   // stack is good from Graphics cache usage point of view.
   std::stack<RefPtr<TextureClientHolder> > mPooledClients;
+#if defined(GECKO_W10M)
+ public:
+  // With a minimum age the pool is first in, first out, and a texture is
+  // written again only once it has been back that long; younger ones mean a
+  // new texture. See DXVA2Manager.cpp.
+  void SetW10mMinRecycleAge(uint32_t aMs) { mW10mMinAgeMs = aMs; }
+
+ protected:
+  uint32_t mW10mMinAgeMs = 0;
+  std::deque<std::pair<TimeStamp, RefPtr<TextureClientHolder> > >
+      mW10mAgedClients;
+#endif
   Mutex mLock MOZ_UNANNOTATED;
   bool mIsDestroyed;
 };

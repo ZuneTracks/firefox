@@ -8780,6 +8780,18 @@
   value: false
   mirror: always
 
+# A video frame whose texture holds an older conversion than the one the
+# surface drew last is not drawn; the last texture is drawn again instead.
+# On a Lumia 1520 (feature level 9_3) one composite in about eleven showed
+# the frame from 7 conversions before, a jump back three times a second.
+# Returned textures wait 100 ms before reuse
+# (media.wmf.gecko-w10m.recycle-min-age-ms), so the last one still holds its
+# frame. Software WebRender with the D3D11 compositor only.
+- name: gfx.webrender.gecko-w10m.video-no-backstep
+  type: RelaxedAtomicBool
+  value: true
+  mirror: always
+
 # Shader warmup starts on the render thread as soon as it has its GL context,
 # in the idle time before the window's compositor exists, instead of after the
 # renderer is made: the program binaries read from the profile's shader-cache
@@ -13032,6 +13044,24 @@
 -   name: media.wmf.gecko-w10m.dxva-settle-ms
     type: RelaxedAtomicUint32
     value: 1000
+    mirror: always
+
+# Frames that stay on the GPU at feature level 9_3 (nothing shared, no fence):
+# a converted-frame texture handed back by the compositor is written again
+# only once it has been back this long, oldest first, instead of at once --
+# the one just handed back may still be drawn. 0: upstream's pool.
+-   name: media.wmf.gecko-w10m.recycle-min-age-ms
+    type: RelaxedAtomicUint32
+    value: 100
+    mirror: always
+
+# mediaCapabilities.decodingInfo calls no frame rate above this smooth or power
+# efficient (MediaCapabilities.cpp), so automatic quality picks 30 frames a
+# second where the GPU cannot show 60. -1: 30 at Direct3D feature level 9_x,
+# no cap above it; 0: no cap.
+-   name: media.mediacapabilities.gecko-w10m.max-smooth-fps
+    type: RelaxedAtomicInt32
+    value: -1
     mirror: always
 
 # H.264 mediaCapabilities.decodingInfo answered from what the GPU's video

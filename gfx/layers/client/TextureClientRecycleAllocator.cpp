@@ -134,6 +134,9 @@ TextureClientRecycleAllocator::~TextureClientRecycleAllocator() {
   while (!mPooledClients.empty()) {
     mPooledClients.pop();
   }
+#if defined(GECKO_W10M)
+  mW10mAgedClients.clear();
+#endif
   MOZ_ASSERT(mInUseClients.empty());
 }
 
@@ -162,6 +165,14 @@ TextureClientRecycleAllocator::CreateOrRecycle(
     if (mIsDestroyed || !mKnowsCompositor->GetTextureForwarder()) {
       return Err(NS_ERROR_NOT_AVAILABLE);
     }
+#if defined(GECKO_W10M)
+    if (mW10mMinAgeMs && !mW10mAgedClients.empty() &&
+        (TimeStamp::Now() - mW10mAgedClients.front().first).ToMilliseconds() >=
+            double(mW10mMinAgeMs)) {
+      mPooledClients.push(mW10mAgedClients.front().second);
+      mW10mAgedClients.pop_front();
+    }
+#endif
     if (!mPooledClients.empty()) {
       textureHolder = mPooledClients.top();
       mPooledClients.pop();
@@ -219,6 +230,9 @@ void TextureClientRecycleAllocator::ShrinkToMinimumSize() {
   while (!mPooledClients.empty()) {
     mPooledClients.pop();
   }
+#if defined(GECKO_W10M)
+  mW10mAgedClients.clear();
+#endif
   // We can not clear using TextureClients safely.
   // Just clear WillRecycle here.
   std::map<TextureClient*, RefPtr<TextureClientHolder> >::iterator it;
@@ -233,6 +247,9 @@ void TextureClientRecycleAllocator::Destroy() {
   while (!mPooledClients.empty()) {
     mPooledClients.pop();
   }
+#if defined(GECKO_W10M)
+  mW10mAgedClients.clear();
+#endif
   mIsDestroyed = true;
 }
 
@@ -252,6 +269,13 @@ void TextureClientRecycleAllocator::RecycleTextureClient(
                                    // TextureClientHolder within lock.
       if (textureHolder->WillRecycle() && !mIsDestroyed &&
           mPooledClients.size() < mMaxPooledSize) {
+#if defined(GECKO_W10M)
+        if (mW10mMinAgeMs) {
+          if (mW10mAgedClients.size() < mMaxPooledSize) {
+            mW10mAgedClients.emplace_back(TimeStamp::Now(), textureHolder);
+          }
+        } else
+#endif
         mPooledClients.push(textureHolder);
       }
       mInUseClients.erase(aClient);

@@ -39,6 +39,10 @@
 #include "nsIPrincipal.h"
 
 #if defined(GECKO_W10M) && defined(MOZ_WMF)
+#  include <d3d11.h>
+#  include "mozilla/StaticPrefs_media.h"
+#  include "mozilla/gfx/DeviceManagerDx.h"
+extern "C" void GeckoW10mNote(const char* aText);
 namespace mozilla {
 // WMFDecoderModule.cpp: H.264 decodingInfo from the DXVA probe, without
 // building a decoder; false when a decoder has to answer.
@@ -1168,6 +1172,40 @@ void MediaCapabilities::CreateNonWebRTCDecodingInfo(
                info.mSupported = true;
                info.mSmooth = smooth;
                info.mPowerEfficient = powerEfficient;
+#if defined(GECKO_W10M) && defined(MOZ_WMF)
+               // A phone at Direct3D feature level 9_3 (Lumia 1520, 950,
+               // 650) does not keep up with more than 30 frames a second: the
+               // 1520 showed about 16 of 720p60's. As Venetium does on the same
+               // phones, no frame rate above the cap is called smooth or power
+               // efficient, so a player that picks by decodingInfo (YouTube's
+               // automatic quality) takes 30; a higher rate chosen by hand
+               // still plays. -1: 30 at feature level 9_x, no cap above it.
+               if (aConfiguration.mVideo.WasPassed()) {
+                 int32_t cap =
+                     StaticPrefs::media_mediacapabilities_gecko_w10m_max_smooth_fps();
+                 if (cap < 0) {
+                   auto* const dm = gfx::DeviceManagerDx::Get();
+                   const unsigned level =
+                       dm ? dm->GetCompositorFeatureLevel() : 0;
+                   cap = level && level < unsigned(D3D_FEATURE_LEVEL_10_0) ? 30
+                                                                           : 0;
+                 }
+                 const double fps = aConfiguration.mVideo.Value().mFramerate;
+                 if (cap > 0 && fps > cap + 0.5) {
+                   info.mSmooth = false;
+                   info.mPowerEfficient = false;
+                   static Atomic<bool> sNoted(false);
+                   if (!sNoted.exchange(true)) {
+                     nsPrintfCString note(
+                         "media: decodingInfo calls %.0f fps not smooth -- more "
+                         "than %d on this GPU "
+                         "(media.mediacapabilities.gecko-w10m.max-smooth-fps)",
+                         fps, cap);
+                     GeckoW10mNote(note.get());
+                   }
+                 }
+               }
+#endif
                LOG("{} -> {}", aConfiguration, info);
                promise->MaybeResolve(std::move(info));
              })

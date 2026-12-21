@@ -416,6 +416,8 @@ impl TileNode {
 
                         // If not the same, mark this node as dirty and update the dirty rect
                         if prim_compare_result != PrimitiveCompareResult::Equal {
+                            crate::invalidation::GECKO_W10M_PRIM_CHANGES[prim_compare_result as usize]
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             if invalidation_reason.is_none() {
                                 *invalidation_reason = Some(InvalidationReason::Content);
                             }

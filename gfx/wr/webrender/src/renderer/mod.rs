@@ -712,6 +712,64 @@ fn gecko_w10m_composite_stats(state: &CompositeState) {
             .lock()
             .map(|r| r.clone())
             .unwrap_or_default();
+        // Why tiles were redrawn, and the video surfaces of this frame: where,
+        // which image, opaque or blended.
+        let mut why = String::new();
+        for (i, count) in crate::invalidation::GECKO_W10M_INVALIDATIONS.iter().enumerate() {
+            let n = count.swap(0, Relaxed);
+            if n > 0 {
+                why += &format!(" {} {}", crate::invalidation::GECKO_W10M_INVALIDATION_NAMES[i], n);
+            }
+        }
+        let mut changes = String::new();
+        for (i, count) in crate::invalidation::GECKO_W10M_PRIM_CHANGES.iter().enumerate() {
+            let n = count.swap(0, Relaxed);
+            if n > 0 {
+                changes += &format!(" {} {}", crate::invalidation::GECKO_W10M_PRIM_CHANGE_NAMES[i], n);
+            }
+        }
+        let mut videos = String::new();
+        for tile in state.tiles.iter() {
+            if let CompositeTileSurface::ExternalSurface { external_surface_index } = tile.surface {
+                // A diagnostic must never panic the renderer: the state may
+                // be one whose transforms or surfaces are already gone.
+                let (Some(r), Some(s)) = (
+                    state.try_get_device_rect(&tile.local_rect, tile.transform_index),
+                    state.external_surfaces.get(external_surface_index.0),
+                ) else {
+                    videos += " [?]";
+                    continue;
+                };
+                let c = tile.device_clip_rect;
+                videos += &format!(
+                    " [#{} {} image {} {:?} z{} {:.0},{:.0} {:.0}x{:.0} clip {:.0},{:.0} {:.0}x{:.0}{}]",
+                    external_surface_index.0,
+                    match s.color_data {
+                        ResolvedExternalSurfaceColorData::Yuv { .. } => "yuv",
+                        _ => "rgb",
+                    },
+                    s.external_image_id.map(|id| id.0 as i64).unwrap_or(-1),
+                    tile.kind,
+                    tile.z_id.0,
+                    r.min.x, r.min.y, r.width(), r.height(),
+                    c.min.x, c.min.y, c.width(), c.height(),
+                    if tile.clip_index.is_some() { " rounded" } else { "" },
+                );
+            }
+        }
+        let mut opacity = String::new();
+        if let Ok(mut seen) = crate::invalidation::compare::GECKO_W10M_OPACITY.lock() {
+            for (key, n, last) in seen.drain(..) {
+                opacity += &format!(" [{} x{} now {}]", key, n, last);
+            }
+        }
+        crate::device::gecko_w10m_note_always(&format!(
+            "wr: tiles invalidated by:{}; primitives that differed:{}; opacity that changed:{}; video surfaces now:{}",
+            if why.is_empty() { " nothing" } else { &why },
+            if changes.is_empty() { " none" } else { &changes },
+            if opacity.is_empty() { " none" } else { &opacity },
+            if videos.is_empty() { " none" } else { &videos },
+        ));
         crate::device::gecko_w10m_note_always(&format!(
             "wr: last {} composites -- {} with a video as a surface of its own, {} of those blended; video as underlay {} times, as overlay {} times{}; {:.1} tiles a frame, {:.1} of them redrawn; a frame clears {:.2} of the screen, draws {:.2} opaque and {:.2} blended",
             frames,
@@ -796,7 +854,10 @@ fn gecko_w10m_covered(
         if other == index || tile.z_id.0 >= z {
             continue;
         }
-        let valid = state.get_device_rect(&tile.local_valid_rect, tile.transform_index);
+        let Some(valid) = state.try_get_device_rect(&tile.local_valid_rect, tile.transform_index)
+        else {
+            continue;
+        };
         if let Some(r) = valid
             .intersection(&tile.device_clip_rect)
             .and_then(|r| r.intersection(rect))
@@ -830,11 +891,19 @@ pub(crate) fn gecko_w10m_offer_videos(state: &CompositeState) {
             if tile.kind != TileKind::Opaque || tile.clip_index.is_some() {
                 continue;
             }
-            let surface = &state.external_surfaces[external_surface_index.0];
+            // Some states carry tiles whose external surface index is the
+            // invalid one (the surfaces list is empty): nothing to offer.
+            let Some(surface) = state.external_surfaces.get(external_surface_index.0) else {
+                continue;
+            };
             if let (ResolvedExternalSurfaceColorData::Yuv { .. }, Some(id)) =
                 (&surface.color_data, surface.external_image_id)
             {
-                let tile_rect = state.get_device_rect(&tile.local_rect, tile.transform_index);
+                let Some(tile_rect) =
+                    state.try_get_device_rect(&tile.local_rect, tile.transform_index)
+                else {
+                    continue;
+                };
                 let clip_rect = tile_rect
                     .intersection(&tile.device_clip_rect)
                     .unwrap_or(DeviceRect::zero());

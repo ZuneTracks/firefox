@@ -146,6 +146,8 @@ class RenderCompositorLayersSWGL : public RenderCompositor {
     uint32_t mW10mDrawnAttach = 0;
     uint32_t mW10mDrawnSeq = 0;
     void* mW10mDrawnTex = nullptr;
+    // The image drawn last, drawn again in place of an older conversion.
+    RefPtr<RenderTextureHost> mW10mDrawnHost;
 #endif
 
     struct IdHashFn {

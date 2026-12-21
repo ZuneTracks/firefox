@@ -778,32 +778,109 @@ void RenderCompositorD3D11SWGL::HandleExternalImage(
       if (seq && cursor != mSurfaces.end()) {
         static uint32_t sDraws = 0;
         static uint32_t sOlder = 0;
+        static uint32_t sKept = 0;
+        static uint32_t sNewFrames = 0;
         static uint32_t sRewritten = 0;
         static uint32_t sNotes = 0;
         Surface* surface = cursor->second.get();
+        bool redrawn = false;
         if (seq < surface->mW10mDrawnSeq) {
           sOlder++;
+          static uint32_t sOlderNotes = 0;
+          if (sOlderNotes < 12) {
+            sOlderNotes++;
+            char note[160];
+            SprintfLiteral(note,
+                           "video: drew conversion %u after %u (%s texture)",
+                           seq, surface->mW10mDrawnSeq,
+                           tex == surface->mW10mDrawnTex ? "the same"
+                                                         : "another");
+            GeckoW10mNote(note);
+          }
+          // Draw the last frame again rather than go back (the pref's
+          // comment in StaticPrefList.yaml).
+          if (StaticPrefs::gfx_webrender_gecko_w10m_video_no_backstep() &&
+              surface->mW10mDrawnHost &&
+              surface->mW10mDrawnHost != aExternalImage) {
+            auto* prev = surface->mW10mDrawnHost->AsRenderDXGITextureHost();
+            if (prev && prev->EnsureD3D11Texture2D(GetDevice())) {
+              sKept++;
+              aExternalImage = surface->mW10mDrawnHost;
+              host = prev;
+              redrawn = true;
+            }
+          }
         }
-        if (tex == surface->mW10mDrawnTex &&
-            surface->mW10mAttaches == surface->mW10mDrawnAttach &&
-            seq != surface->mW10mDrawnSeq) {
-          sRewritten++;
+        if (!redrawn) {
+          if (tex == surface->mW10mDrawnTex &&
+              surface->mW10mAttaches == surface->mW10mDrawnAttach &&
+              seq != surface->mW10mDrawnSeq) {
+            sRewritten++;
+          }
+          if (seq != surface->mW10mDrawnSeq) {
+            // Frame pacing: how many display refreshes each frame stayed.
+            // 30 fps on 60 Hz should be all 2s; 24 fps 2s and 3s in turn.
+            // Counted across surfaces, with the performance counter.
+            static uint32_t sPaced[6] = {};
+            static uint32_t sPacedCount = 0;
+            static uint32_t sPacedNotes = 0;
+            static LONGLONG sLastNewFrame = 0;
+            static LONGLONG sFreq = 0;
+            if (!sFreq) {
+              LARGE_INTEGER f;
+              ::QueryPerformanceFrequency(&f);
+              sFreq = f.QuadPart ? f.QuadPart : 1;
+            }
+            LARGE_INTEGER qpc;
+            ::QueryPerformanceCounter(&qpc);
+            sNewFrames++;
+            if (sLastNewFrame) {
+              const double ms =
+                  double(qpc.QuadPart - sLastNewFrame) * 1000.0 / sFreq;
+              uint32_t vsyncs = uint32_t(ms / 16.667 + 0.5);
+              if (vsyncs > 5) {
+                vsyncs = 5;
+              }
+              sPaced[vsyncs]++;
+              if (++sPacedCount >= 300) {
+                if (sPacedNotes < 20) {
+                  sPacedNotes++;
+                  char note[200];
+                  SprintfLiteral(note,
+                                 "video: 300 new frames stayed on screen for "
+                                 "0 refreshes %u, 1 %u, 2 %u, 3 %u, 4 %u, "
+                                 "5 or more %u",
+                                 sPaced[0], sPaced[1], sPaced[2], sPaced[3],
+                                 sPaced[4], sPaced[5]);
+                  GeckoW10mNote(note);
+                }
+                sPacedCount = 0;
+                for (uint32_t& n : sPaced) {
+                  n = 0;
+                }
+              }
+            }
+            sLastNewFrame = qpc.QuadPart;
+          }
+          surface->mW10mDrawnTex = tex;
+          surface->mW10mDrawnAttach = surface->mW10mAttaches;
+          surface->mW10mDrawnSeq = seq;
+          surface->mW10mDrawnHost = aExternalImage;
         }
-        surface->mW10mDrawnTex = tex;
-        surface->mW10mDrawnAttach = surface->mW10mAttaches;
-        surface->mW10mDrawnSeq = seq;
         if (++sDraws == 900) {
           if (sNotes < 20) {
             sNotes++;
             char note[256];
             SprintfLiteral(note,
                            "video: %u composites drew the video; %u drew an "
-                           "older conversion than the one before, %u drew a "
-                           "texture rewritten since it was attached",
-                           sDraws, sOlder, sRewritten);
+                           "older conversion than the one before (%u of them "
+                           "drew the last frame again instead), %u drew a "
+                           "texture rewritten since it was attached; %u "
+                           "new frames",
+                           sDraws, sOlder, sKept, sRewritten, sNewFrames);
             GeckoW10mNote(note);
           }
-          sDraws = sOlder = sRewritten = 0;
+          sDraws = sOlder = sKept = sRewritten = sNewFrames = 0;
         }
       }
     }

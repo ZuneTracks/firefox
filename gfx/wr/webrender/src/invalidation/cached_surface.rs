@@ -310,6 +310,8 @@ impl CachedSurface {
         }
 
         if self.invalidation_reason.is_none() {
+            crate::invalidation::GECKO_W10M_INVALIDATIONS[reason.gecko_w10m_index()]
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.invalidation_reason = Some(reason);
         }
     }

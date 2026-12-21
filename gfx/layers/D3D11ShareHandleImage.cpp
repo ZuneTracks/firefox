@@ -211,6 +211,15 @@ void D3D11RecycleAllocator::SetPreferredSurfaceFormat(
   // We can't handle the native source format, set it to BGRA which will
   // force the caller to convert it later.
   mUsableSurfaceFormat = gfx::SurfaceFormat::B8G8R8A8;
+#if defined(GECKO_W10M)
+  // Converted video frames are opaque: saying so lets WebRender treat the
+  // video as an occluder instead of blending it over the page tiles behind it.
+  // The texture stays B8G8R8A8_UNORM (D3D11TextureData::Create).
+  if (!CompositorTakesYUVTextures() &&
+      mDevice == gfx::DeviceManagerDx::Get()->GetCompositorDevice()) {
+    mUsableSurfaceFormat = gfx::SurfaceFormat::B8G8R8X8;
+  }
+#endif
 }
 
 already_AddRefed<TextureClient> D3D11RecycleAllocator::CreateOrRecycleClient(
